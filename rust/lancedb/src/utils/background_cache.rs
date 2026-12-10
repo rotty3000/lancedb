@@ -76,6 +76,9 @@ pub struct BackgroundCache<V, E> {
     inner: Arc<Mutex<CacheInner<V, E>>>,
     ttl: Duration,
     refresh_window: Duration,
+    /// How to tell which of two values is newer (see [`Self::with_order`]).
+    /// `None` = unordered: [`Self::reseed`] always replaces.
+    order: Option<fn(&V, &V) -> std::cmp::Ordering>,
 }
 
 impl<V, E> std::fmt::Debug for BackgroundCache<V, E> {
@@ -93,6 +96,7 @@ impl<V, E> Clone for BackgroundCache<V, E> {
             inner: self.inner.clone(),
             ttl: self.ttl,
             refresh_window: self.refresh_window,
+            order: self.order,
         }
     }
 }
@@ -122,7 +126,44 @@ where
             })),
             ttl,
             refresh_window,
+            order: None,
         }
+    }
+
+    /// Order the values, so [`Self::reseed`] and a refresh racing it keep
+    /// the newer of two (e.g. a dataset's manifest version).
+    pub fn with_order(mut self, order: fn(&V, &V) -> std::cmp::Ordering) -> Self {
+        self.order = Some(order);
+        self
+    }
+
+    /// Re-seed the cache with a value just observed to be current (a reload's
+    /// refresh, a write's committed dataset), fresh as of now, instead of
+    /// [`invalidating`](Self::invalidate) it and paying a fetch on the next
+    /// [`get()`](Self::get) (knowdb #1174 reclaim-C).
+    ///
+    /// With an [order](Self::with_order):
+    /// - an older value never replaces a newer cached one, and does not
+    ///   restart that value's TTL;
+    /// - a fetch in flight is not discarded (the generation is not bumped):
+    ///   its result replaces the seed only if newer, and its waiters get the
+    ///   newer of the two (see `start_fetch`).
+    pub fn reseed(&self, value: V) {
+        let mut cache = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(order) = self.order {
+            let known = match &cache.state {
+                State::Current(known, _) => Some(known),
+                State::Refreshing {
+                    previous: Some((known, _)),
+                    ..
+                } => Some(known),
+                _ => None,
+            };
+            if known.is_some_and(|known| order(known, &value) == std::cmp::Ordering::Greater) {
+                return;
+            }
+        }
+        cache.state = State::Current(value, clock::now());
     }
 
     /// Returns the cached value if it's fresh (not in the refresh window).
@@ -266,9 +307,28 @@ where
         Fut: Future<Output = Result<V, E>> + Send + 'static,
     {
         let generation = cache.generation;
-        let shared = async move { (fetch)().await.map_err(Arc::new) }
-            .boxed()
-            .shared();
+        let order = self.order;
+        // Weak: the future lives in the state it reads, so a strong handle
+        // would be a cycle until the fetch completes.
+        let inner_for_fetch = Arc::downgrade(&self.inner);
+        let shared = async move {
+            let fetched = (fetch)().await.map_err(Arc::new)?;
+            // A `reseed` that landed while this fetch was in flight (state
+            // `Current` again, same generation) may hold a newer value: the
+            // waiters get the newer of the two (knowdb #1174 reclaim-C).
+            if let (Some(order), Some(inner)) = (order, inner_for_fetch.upgrade()) {
+                let cache = inner.lock().unwrap_or_else(|e| e.into_inner());
+                if cache.generation == generation
+                    && let State::Current(seeded, _) = &cache.state
+                    && order(seeded, &fetched) == std::cmp::Ordering::Greater
+                {
+                    return Ok(seeded.clone());
+                }
+            }
+            Ok(fetched)
+        }
+        .boxed()
+        .shared();
 
         // Spawn task to eagerly drive the future and update state on completion
         let inner = self.inner.clone();
@@ -282,12 +342,21 @@ where
             }
             match result {
                 Ok(value) => {
+                    // Re-seeded mid-flight with a value at least as new:
+                    // keep it, and its timestamp.
+                    if let (Some(order), State::Current(seeded, _)) = (order, &cache.state)
+                        && order(&value, seeded) != std::cmp::Ordering::Greater
+                    {
+                        return;
+                    }
                     cache.state = State::Current(value, clock::now());
                 }
                 Err(_) => {
                     let prev = match &cache.state {
                         State::Refreshing { previous, .. } => previous.clone(),
-                        _ => None,
+                        // Re-seeded mid-flight: the seed stands.
+                        State::Current(..) => return,
+                        State::Empty => None,
                     };
                     cache.state = match prev {
                         Some((v, t)) => State::Current(v, t),
@@ -606,6 +675,110 @@ mod tests {
         // Should get fresh data, not the stale background result
         let v = cache.get(ok_fetcher(count.clone(), "fresh")).await.unwrap();
         assert_eq!(v, "fresh");
+    }
+
+    /// A cache of versions, ordered so a re-seed keeps the newer value.
+    fn versioned_cache() -> BackgroundCache<u64, TestError> {
+        BackgroundCache::new(TEST_TTL, TEST_REFRESH_WINDOW).with_order(|a, b| a.cmp(b))
+    }
+
+    /// A fetcher that reports when it started and returns `value` only once
+    /// `gate` is notified, so a test can act while the fetch is in flight.
+    fn gated_fetcher(
+        started: Arc<AtomicUsize>,
+        gate: Arc<tokio::sync::Notify>,
+        value: u64,
+    ) -> impl FnOnce() -> BoxFuture<'static, Result<u64, TestError>> + Send + 'static {
+        move || {
+            started.fetch_add(1, Ordering::SeqCst);
+            async move {
+                gate.notified().await;
+                Ok(value)
+            }
+            .boxed()
+        }
+    }
+
+    /// Expire `seed`, start a gated refresh returning `fetched` with one
+    /// waiter on it, re-seed `reseeded` mid-flight, then release the fetch.
+    /// Returns (what the waiter got, what the cache serves afterwards).
+    async fn reseed_during_refresh(seed: u64, fetched: u64, reseeded: u64) -> (u64, Option<u64>) {
+        let cache = versioned_cache();
+        cache.seed(seed);
+        clock::advance_by(TEST_TTL + Duration::from_secs(1));
+
+        let started = Arc::new(AtomicUsize::new(0));
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let waiter = {
+            let cache = cache.clone();
+            let fetch = gated_fetcher(started.clone(), gate.clone(), fetched);
+            tokio::spawn(async move { cache.get(fetch).await })
+        };
+        while started.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+
+        cache.reseed(reseeded);
+        gate.notify_one();
+        let got = waiter
+            .await
+            .expect("waiter task")
+            .map_err(|e| e.0.clone())
+            .expect("waiter result");
+        // Let the refresh's driver task record its result.
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        (got, cache.try_get())
+    }
+
+    /// knowdb #1174 reclaim-C: a re-seed racing an in-flight refresh that
+    /// read an OLDER version keeps the seeded one, and the refresh's waiter
+    /// gets a value at least as new as the seed.
+    #[tokio::test]
+    async fn test_reseed_during_refresh_keeps_the_newer_seed_1174() {
+        assert_eq!(reseed_during_refresh(1, 2, 3).await, (3, Some(3)));
+    }
+
+    /// knowdb #1174 reclaim-C: an in-flight refresh that read a NEWER
+    /// version than the re-seed wins over it.
+    #[tokio::test]
+    async fn test_refresh_newer_than_the_reseed_wins_1174() {
+        assert_eq!(reseed_during_refresh(1, 5, 3).await, (5, Some(5)));
+    }
+
+    /// knowdb #1174 reclaim-C: a re-seed never moves the cache backwards and
+    /// never restarts an older value's TTL; a newer re-seed restarts it.
+    #[tokio::test]
+    async fn test_reseed_never_moves_backwards_1174() {
+        let cache = versioned_cache();
+        cache.seed(5);
+        clock::advance_by(Duration::from_secs(20));
+        cache.reseed(3);
+        assert_eq!(cache.try_get(), Some(5));
+        clock::advance_by(Duration::from_secs(6));
+        assert_eq!(
+            cache.try_get(),
+            None,
+            "the older re-seed did not refresh the TTL"
+        );
+        cache.reseed(6);
+        assert_eq!(
+            cache.try_get(),
+            Some(6),
+            "a newer re-seed is fresh as of now"
+        );
+    }
+
+    /// knowdb #1174 reclaim-C: a re-seed fills an empty (invalidated) cache.
+    #[tokio::test]
+    async fn test_reseed_fills_an_invalidated_cache_1174() {
+        let cache = versioned_cache();
+        cache.seed(1);
+        cache.invalidate();
+        assert_eq!(cache.try_get(), None);
+        cache.reseed(2);
+        assert_eq!(cache.try_get(), Some(2));
     }
 
     /// Helper: poison the inner mutex of a BackgroundCache.

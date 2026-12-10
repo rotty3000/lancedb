@@ -64,7 +64,7 @@ impl DatasetConsistencyWrapper {
             Some(d) if d == Duration::ZERO => ConsistencyMode::Strong,
             Some(d) => {
                 let refresh_window = std::cmp::min(std::time::Duration::from_secs(3), d / 4);
-                let cache = BackgroundCache::new(d, refresh_window);
+                let cache = BackgroundCache::new(d, refresh_window).with_order(by_manifest_version);
                 cache.seed(dataset.clone());
                 ConsistencyMode::Eventual(cache)
             }
@@ -178,6 +178,11 @@ impl DatasetConsistencyWrapper {
     /// If the wrapper has since transitioned to time-travel mode (e.g. via a
     /// concurrent [`as_time_travel`](Self::as_time_travel) call), the update
     /// is silently ignored — the write already committed to storage.
+    ///
+    /// Under Eventual consistency a stored dataset re-seeds the background
+    /// cache (it is the latest version as of the commit), so the next read
+    /// does not probe `_versions/` again (knowdb #1174 reclaim-C). An update
+    /// that is not stored (older than the current one) invalidates, as before.
     pub fn update(&self, dataset: Dataset) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.pinned_version.is_some() {
@@ -186,12 +191,22 @@ impl DatasetConsistencyWrapper {
             // cached pointer.
             return;
         }
-        if dataset.manifest().version >= state.dataset.manifest().version {
-            state.dataset = Arc::new(dataset);
-        }
-        drop(state);
+        let stored = if dataset.manifest().version >= state.dataset.manifest().version {
+            let dataset = Arc::new(dataset);
+            state.dataset = dataset.clone();
+            Some(dataset)
+        } else {
+            None
+        };
+        // Seed under the state lock, so a concurrent `as_branch` /
+        // `as_latest` (which swap the dataset, then invalidate) cannot be
+        // overtaken by a seed of the dataset they replaced. Lock order is
+        // state -> cache everywhere; no path takes the cache lock first.
         if let ConsistencyMode::Eventual(bg_cache) = &self.consistency {
-            bg_cache.invalidate();
+            match stored {
+                Some(dataset) => bg_cache.reseed(dataset),
+                None => bg_cache.invalidate(),
+            }
         }
     }
 
@@ -309,9 +324,21 @@ impl DatasetConsistencyWrapper {
 
         match pinned_version {
             None => {
-                refresh_latest(self.state.clone()).await?;
+                let refreshed = refresh_latest(self.state.clone()).await?;
                 if let ConsistencyMode::Eventual(bg_cache) = &self.consistency {
-                    bg_cache.invalidate();
+                    // knowdb #1174 reclaim-C: re-seed the cache with the
+                    // dataset this reload just resolved (latest as of now),
+                    // instead of invalidating it and making the next read
+                    // probe `_versions/` a second time. Only when the state
+                    // still holds that very dataset: if a concurrent write,
+                    // branch switch or pin replaced it, fall back to the old
+                    // invalidate. Under the state lock (see `update`).
+                    let state = self.state.lock()?;
+                    if state.pinned_version.is_none() && Arc::ptr_eq(&state.dataset, &refreshed) {
+                        bg_cache.reseed(refreshed);
+                    } else {
+                        bg_cache.invalidate();
+                    }
                 }
             }
             Some(version) => {
@@ -330,6 +357,11 @@ impl DatasetConsistencyWrapper {
 
         Ok(())
     }
+}
+
+/// The Eventual cache's order: the newer manifest version wins a re-seed race.
+fn by_manifest_version(a: &Arc<Dataset>, b: &Arc<Dataset>) -> std::cmp::Ordering {
+    a.manifest().version.cmp(&b.manifest().version)
 }
 
 async fn refresh_latest(state: Arc<Mutex<DatasetState>>) -> Result<Arc<Dataset>> {
@@ -613,8 +645,8 @@ mod tests {
         let ds_v2 = append_to_dataset(uri).await;
         wrapper.update(ds_v2);
 
-        // get() should return v2 immediately (update invalidated the bg_cache,
-        // and the mutex state was updated)
+        // get() should return v2 immediately (update re-seeded the bg_cache
+        // with v2, knowdb #1174, and the mutex state was updated)
         let v = wrapper.get().await.unwrap().version().version;
         assert_eq!(v, 2);
     }
@@ -733,6 +765,301 @@ mod tests {
         }
         let s = io_stats.incremental_stats();
         assert_eq!(s.read_iops, 0, "step 5, elapsed={:?}", start.elapsed());
+    }
+
+    /// Requests a table made on its `_versions/` directory, split by kind.
+    /// A manifest GET is not a probe: it is paid only when the version moved.
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+    struct VersionsRequests {
+        lists: u64,
+        heads: u64,
+        other_gets: u64,
+        manifest_gets: u64,
+    }
+
+    impl VersionsRequests {
+        /// Requests spent finding the latest version (LIST, HEAD, hint GET).
+        fn probes(&self) -> u64 {
+            self.lists + self.heads + self.other_gets
+        }
+    }
+
+    /// An object-store wrapper counting `_versions/` requests (knowdb #1174).
+    #[derive(Debug, Default, Clone)]
+    struct VersionsRequestCounter(Arc<Mutex<VersionsRequests>>);
+
+    impl VersionsRequestCounter {
+        fn take(&self) -> VersionsRequests {
+            std::mem::take(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner()))
+        }
+    }
+
+    impl lance::io::WrappingObjectStore for VersionsRequestCounter {
+        fn wrap(
+            &self,
+            _store_prefix: &str,
+            target: Arc<dyn object_store::ObjectStore>,
+        ) -> Arc<dyn object_store::ObjectStore> {
+            Arc::new(VersionsCountingStore {
+                target,
+                counts: self.0.clone(),
+            })
+        }
+
+        /// `None`: no pushed-down listing may walk past the counter.
+        fn wrap_paginated(
+            &self,
+            _store_prefix: &str,
+            _original: Arc<dyn object_store::list::PaginatedListStore>,
+        ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
+            None
+        }
+    }
+
+    #[derive(Debug)]
+    struct VersionsCountingStore {
+        target: Arc<dyn object_store::ObjectStore>,
+        counts: Arc<Mutex<VersionsRequests>>,
+    }
+
+    impl std::fmt::Display for VersionsCountingStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "VersionsCountingStore({})", self.target)
+        }
+    }
+
+    impl VersionsCountingStore {
+        fn note(&self, path: Option<&object_store::path::Path>, bump: fn(&mut VersionsRequests)) {
+            if path.is_some_and(|p| p.as_ref().contains("_versions")) {
+                bump(&mut self.counts.lock().unwrap_or_else(|e| e.into_inner()));
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl object_store::ObjectStore for VersionsCountingStore {
+        async fn put_opts(
+            &self,
+            location: &object_store::path::Path,
+            bytes: object_store::PutPayload,
+            opts: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            self.target.put_opts(location, bytes, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &object_store::path::Path,
+            opts: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.target.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &object_store::path::Path,
+            options: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            if options.head {
+                self.note(Some(location), |c| c.heads += 1);
+            } else if location.as_ref().ends_with(".manifest") {
+                self.note(Some(location), |c| c.manifest_gets += 1);
+            } else {
+                self.note(Some(location), |c| c.other_gets += 1);
+            }
+            self.target.get_opts(location, options).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<
+                'static,
+                object_store::Result<object_store::path::Path>,
+            >,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+        {
+            self.target.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
+            self.note(prefix, |c| c.lists += 1);
+            self.target.list(prefix)
+        }
+
+        fn list_with_offset(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+            offset: &object_store::path::Path,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
+            self.note(prefix, |c| c.lists += 1);
+            self.target.list_with_offset(prefix, offset)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> object_store::Result<object_store::ListResult> {
+            self.note(prefix, |c| c.lists += 1);
+            self.target.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &object_store::path::Path,
+            to: &object_store::path::Path,
+            options: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.target.copy_opts(from, to, options).await
+        }
+
+        async fn rename_opts(
+            &self,
+            from: &object_store::path::Path,
+            to: &object_store::path::Path,
+            options: object_store::RenameOptions,
+        ) -> object_store::Result<()> {
+            self.target.rename_opts(from, to, options).await
+        }
+    }
+
+    /// An Eventual-consistency table (60 s interval, so no TTL lapse can land
+    /// inside a step) whose `_versions/` requests are counted.
+    async fn counted_eventual_table() -> (crate::Connection, crate::Table, VersionsRequestCounter) {
+        counted_eventual_table_at("memory://").await
+    }
+
+    async fn counted_eventual_table_at(
+        uri: &str,
+    ) -> (crate::Connection, crate::Table, VersionsRequestCounter) {
+        let db = connect(uri)
+            .read_consistency_interval(Duration::from_secs(60))
+            .execute()
+            .await
+            .expect("connect");
+        let counter = VersionsRequestCounter::default();
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let table = db
+            .create_empty_table("t1174", schema)
+            .write_options(WriteOptions {
+                lance_write_params: Some(WriteParams {
+                    store_params: Some(ObjectStoreParams {
+                        object_store_wrapper: Some(Arc::new(counter.clone())),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+            })
+            .execute()
+            .await
+            .expect("create table");
+        (db, table, counter)
+    }
+
+    fn one_row_batch(id: i32) -> Box<dyn arrow_array::RecordBatchReader + Send> {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let batch =
+            RecordBatch::try_new(schema.clone(), vec![Arc::new(Int32Array::from(vec![id]))])
+                .expect("batch");
+        Box::new(RecordBatchIterator::new(vec![Ok(batch)], schema))
+    }
+
+    async fn query_rows(table: &crate::Table) -> usize {
+        use crate::query::ExecutableQuery;
+        use futures::TryStreamExt;
+        let batches: Vec<RecordBatch> = table
+            .query()
+            .execute()
+            .await
+            .expect("query")
+            .try_collect()
+            .await
+            .expect("collect");
+        batches.iter().map(|b| b.num_rows()).sum()
+    }
+
+    /// knowdb #1174 reclaim-C: `checkout_latest()` then one read costs ONE
+    /// latest-version probe. Before the fix `reload()` invalidated the
+    /// Eventual cache, so the read's `get()` probed again (2).
+    #[tokio::test]
+    async fn test_checkout_latest_then_query_probes_versions_once_1174() {
+        let (_db, table, counter) = counted_eventual_table().await;
+        table.add(one_row_batch(1)).execute().await.expect("add");
+        counter.take();
+
+        table.checkout_latest().await.expect("checkout_latest");
+        assert_eq!(query_rows(&table).await, 1);
+        let seen = counter.take();
+        assert_eq!(seen.probes(), 1, "checkout_latest + query: {seen:?}");
+    }
+
+    /// knowdb #1174 PERF-R2-2: `version()` straight after `checkout_latest()`
+    /// is answered from the dataset the checkout just seeded.
+    #[tokio::test]
+    async fn test_checkout_latest_then_version_probes_versions_once_1174() {
+        let (_db, table, counter) = counted_eventual_table().await;
+        table.add(one_row_batch(1)).execute().await.expect("add");
+        counter.take();
+
+        table.checkout_latest().await.expect("checkout_latest");
+        let version = table.version().await.expect("version");
+        let seen = counter.take();
+        assert_eq!(version, 2);
+        assert_eq!(seen.probes(), 1, "checkout_latest + version: {seen:?}");
+    }
+
+    /// knowdb #1174 reclaim-C: a write's `update()` seeds the cache with the
+    /// dataset it committed. `add()` reads its own version back through
+    /// `get()` after the update, which re-probed `_versions/` before the fix
+    /// (2 = the commit's own LIST + that one); the next query probes nothing.
+    #[tokio::test]
+    async fn test_write_then_query_reads_the_committed_dataset_1174() {
+        let (_db, table, counter) = counted_eventual_table().await;
+        counter.take();
+
+        table.add(one_row_batch(1)).execute().await.expect("add");
+        let write = counter.take();
+        assert_eq!(query_rows(&table).await, 1);
+        let read = counter.take();
+        assert_eq!(
+            (write.probes(), read.probes()),
+            (1, 0),
+            "update() + read: write {write:?}, query after it {read:?}"
+        );
+    }
+
+    /// knowdb #1174 reclaim-C: the seeded dataset never hides a commit made
+    /// by another handle: within the TTL the cache serves its version (no
+    /// probe, as before), and `checkout_latest()` then a read sees the commit.
+    #[tokio::test]
+    async fn test_checkout_latest_sees_external_commit_1174() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let uri = dir.path().to_str().expect("utf8 tempdir");
+        let (db, table, _counter) = counted_eventual_table_at(uri).await;
+        // A second handle on the same table, as another pod would hold.
+        let other = db
+            .open_table("t1174")
+            .execute()
+            .await
+            .expect("second handle");
+        other
+            .add(one_row_batch(7))
+            .execute()
+            .await
+            .expect("external add");
+
+        assert_eq!(
+            query_rows(&table).await,
+            0,
+            "within the TTL: cached version"
+        );
+        table.checkout_latest().await.expect("checkout_latest");
+        assert_eq!(table.version().await.expect("version"), 2);
+        assert_eq!(query_rows(&table).await, 1);
     }
 
     /// Helper: poison the mutex inside a DatasetConsistencyWrapper.
