@@ -13,7 +13,7 @@ use std::{
 
 use arrow_schema::DataType;
 use chrono::{DateTime, Utc};
-use lance::dataset::cleanup::{CleanupPolicyBuilder, RemovalStats};
+use lance::dataset::cleanup::{CleanupOperation, CleanupPolicyBuilder, RemovalStats};
 use lance::dataset::optimize::{
     CompactionMetrics, CompactionPlan, CompactionPlanner, IndexRemapperOptions,
     compact_files_with_planner, plan_compaction,
@@ -298,31 +298,54 @@ pub(crate) async fn optimize_indices(table: &NativeTable, options: &OptimizeOpti
 ///   unlike Lance's own default, so that `optimize` does not fail (and skip the
 ///   steps after pruning) once a tagged version ages past the cutoff.
 ///
-/// This calls into [lance::dataset::Dataset::cleanup_old_versions] and
-/// returns the result.
+/// An `older_than` too large to subtract from now keeps every version.
+///
+/// This is [`prune_versions_with`] with no configuration.
 pub(crate) async fn cleanup_old_versions(
     table: &NativeTable,
     older_than: Duration,
     delete_unverified: Option<bool>,
     error_if_tagged_old_versions: Option<bool>,
 ) -> Result<RemovalStats> {
-    table.dataset.ensure_mutable()?;
-    let dataset = table.dataset.get().await?;
-    let stats = dataset
-        .cleanup_old_versions(
-            older_than,
-            delete_unverified,
-            Some(error_if_tagged_old_versions.unwrap_or(false)),
-        )
-        .await?;
-    // Computed-column signature sidecars live outside lance's directories;
-    // drop the ones the surviving versions no longer reference.
-    let removed =
-        super::freshness::prune_sidecars(&dataset, delete_unverified.unwrap_or(false)).await?;
-    if removed > 0 {
-        log::debug!("removed {removed} unreferenced computed-column signature sidecars");
-    }
-    Ok(stats)
+    prune_versions_with(
+        &table.dataset,
+        older_than,
+        delete_unverified,
+        error_if_tagged_old_versions,
+        |operation| operation,
+    )
+    .await
+}
+
+/// [`OptimizeAction::Prune`] (see [`cleanup_old_versions`]) with `configure`
+/// applied to lance's [`CleanupOperation`] before it runs, e.g. to pass a
+/// caller-held manifest reference cache or a delete rate limit. `Prune`
+/// itself runs through here with no configuration, so the two cannot drift:
+/// the same mutability check, policy, cleanup and computed-column sidecar
+/// prune.
+pub async fn prune_versions_with<F>(
+    dataset: &super::dataset::DatasetConsistencyWrapper,
+    older_than: Duration,
+    delete_unverified: Option<bool>,
+    error_if_tagged_old_versions: Option<bool>,
+    configure: F,
+) -> Result<RemovalStats>
+where
+    F: for<'a> FnOnce(CleanupOperation<'a>) -> CleanupOperation<'a>,
+{
+    // Lance's own `cleanup_old_versions` computes `now - older_than`, which
+    // panics on overflow; saturate to "nothing is old" instead.
+    let before_timestamp = Utc::now()
+        .checked_sub_signed(older_than)
+        .unwrap_or(DateTime::<Utc>::MIN_UTC);
+    prune_before_with(
+        dataset,
+        before_timestamp,
+        delete_unverified,
+        error_if_tagged_old_versions,
+        configure,
+    )
+    .await
 }
 
 /// Remove dataset versions committed before an absolute timestamp.
@@ -332,15 +355,40 @@ pub(crate) async fn cleanup_old_versions_before(
     delete_unverified: Option<bool>,
     error_if_tagged_old_versions: Option<bool>,
 ) -> Result<RemovalStats> {
-    table.dataset.ensure_mutable()?;
-    let dataset = table.dataset.get().await?;
+    prune_before_with(
+        &table.dataset,
+        before_timestamp,
+        delete_unverified,
+        error_if_tagged_old_versions,
+        |operation| operation,
+    )
+    .await
+}
+
+/// The one spelling of a prune: refuse a pinned checkout, run lance's
+/// cleanup on the current dataset with the policy (tagged old versions are
+/// retained rather than raising an error unless asked), then drop the
+/// computed-column signature sidecars the surviving versions no longer
+/// reference.
+async fn prune_before_with<F>(
+    dataset: &super::dataset::DatasetConsistencyWrapper,
+    before_timestamp: DateTime<Utc>,
+    delete_unverified: Option<bool>,
+    error_if_tagged_old_versions: Option<bool>,
+    configure: F,
+) -> Result<RemovalStats>
+where
+    F: for<'a> FnOnce(CleanupOperation<'a>) -> CleanupOperation<'a>,
+{
+    dataset.ensure_mutable()?;
+    let dataset = dataset.get().await?;
     let mut policy = CleanupPolicyBuilder::default().before_timestamp(before_timestamp);
     if let Some(delete_unverified) = delete_unverified {
         policy = policy.delete_unverified(delete_unverified);
     }
     // Tagged versions are retained rather than raising an error unless asked.
     policy = policy.error_if_tagged_old_versions(error_if_tagged_old_versions.unwrap_or(false));
-    let stats = dataset.cleanup_with_policy(policy.build()).await?;
+    let stats = configure(dataset.cleanup(policy.build())).execute().await?;
     // Computed-column signature sidecars live outside lance's directories;
     // drop the ones the surviving versions no longer reference.
     let removed =
@@ -939,6 +987,115 @@ mod tests {
             .unwrap();
         let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
         assert_eq!(rows, 10);
+    }
+
+    fn tempdir() -> crate::Result<tempfile::TempDir> {
+        tempfile::tempdir().map_err(|e| crate::Error::InvalidInput {
+            message: e.to_string(),
+        })
+    }
+
+    /// Two identical tables of four versions each.
+    async fn twin_tables(dir: &std::path::Path) -> crate::Result<(crate::Table, crate::Table)> {
+        let uri = dir.to_str().ok_or_else(|| crate::Error::InvalidInput {
+            message: "tempdir is not utf-8".to_string(),
+        })?;
+        let conn = connect(uri).execute().await?;
+        let schema = Arc::new(Schema::new(vec![Field::new("i", DataType::Int32, false)]));
+        let make_batch = |start: i32| {
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![Arc::new(Int32Array::from_iter_values(start..start + 10))],
+            )
+        };
+        let mut tables = Vec::new();
+        for name in ["twin_a", "twin_b"] {
+            let table = conn.create_table(name, make_batch(0)?).execute().await?;
+            for i in 1..4 {
+                table.add(make_batch(i * 10)?).execute().await?;
+            }
+            tables.push(table);
+        }
+        let b = tables.pop().ok_or_else(|| crate::Error::InvalidInput {
+            message: "twin".to_string(),
+        })?;
+        let a = tables.pop().ok_or_else(|| crate::Error::InvalidInput {
+            message: "twin".to_string(),
+        })?;
+        Ok((a, b))
+    }
+
+    async fn version_ids(table: &crate::Table) -> crate::Result<Vec<u64>> {
+        let mut versions: Vec<u64> = table
+            .list_versions()
+            .await?
+            .into_iter()
+            .map(|v| v.version)
+            .collect();
+        versions.sort();
+        Ok(versions)
+    }
+
+    /// knowdb #1174 A5: `prune_versions_with` is Prune with the caller's
+    /// configuration applied to lance's cleanup operation, exactly once, and
+    /// otherwise removes what `OptimizeAction::Prune` removes.
+    #[tokio::test]
+    async fn test_prune_versions_with_applies_the_configuration_1174() -> crate::Result<()> {
+        let tmpdir = tempdir()?;
+        let (pruned, configured) = twin_tables(tmpdir.path()).await?;
+        let older_than = chrono::Duration::zero();
+
+        let stats = pruned
+            .optimize(OptimizeAction::Prune {
+                older_than: Some(older_than),
+                delete_unverified: None,
+                error_if_tagged_old_versions: None,
+            })
+            .await?;
+        let by_prune = stats.prune.ok_or_else(|| crate::Error::InvalidInput {
+            message: "prune stats".to_string(),
+        })?;
+
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let wrapper = configured
+            .dataset()
+            .ok_or_else(|| crate::Error::InvalidInput {
+                message: "not native".to_string(),
+            })?;
+        let by_hook = super::prune_versions_with(wrapper, older_than, None, None, |op| {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            op
+        })
+        .await?;
+
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(by_prune.old_versions, 3);
+        assert_eq!(by_hook.old_versions, by_prune.old_versions);
+        assert_eq!(by_hook.bytes_removed, by_prune.bytes_removed);
+        assert_eq!(version_ids(&configured).await?, version_ids(&pruned).await?);
+        assert_eq!(configured.count_rows(None).await?, 40);
+        Ok(())
+    }
+
+    /// knowdb #1174 A5: an `older_than` too large to subtract from now keeps
+    /// every version instead of panicking.
+    #[tokio::test]
+    async fn test_prune_with_an_absurd_older_than_keeps_everything_1174() -> crate::Result<()> {
+        let tmpdir = tempdir()?;
+        let (table, _) = twin_tables(tmpdir.path()).await?;
+        let stats = table
+            .optimize(OptimizeAction::Prune {
+                older_than: Some(chrono::Duration::MAX),
+                delete_unverified: None,
+                error_if_tagged_old_versions: None,
+            })
+            .await?;
+        let prune = stats.prune.ok_or_else(|| crate::Error::InvalidInput {
+            message: "prune stats".to_string(),
+        })?;
+        assert_eq!(prune.old_versions, 0);
+        assert_eq!(version_ids(&table).await?, vec![1, 2, 3, 4]);
+        Ok(())
     }
 
     #[tokio::test]
