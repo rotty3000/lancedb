@@ -138,9 +138,11 @@ where
     }
 
     /// Re-seed the cache with a value just observed to be current (a reload's
-    /// refresh, a write's committed dataset), fresh as of now, instead of
+    /// refresh, which has just LISTed), fresh as of now, instead of
     /// [`invalidating`](Self::invalidate) it and paying a fetch on the next
-    /// [`get()`](Self::get) (knowdb #1174 reclaim-C).
+    /// [`get()`](Self::get) (knowdb #1174 reclaim-C). Not for a write's own
+    /// committed value: that is current only as of the write, and seeding it
+    /// would hide later external commits for a whole TTL.
     ///
     /// With an [order](Self::with_order):
     /// - an older value never replaces a newer cached one, and does not

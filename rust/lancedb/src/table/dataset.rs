@@ -179,10 +179,13 @@ impl DatasetConsistencyWrapper {
     /// concurrent [`as_time_travel`](Self::as_time_travel) call), the update
     /// is silently ignored — the write already committed to storage.
     ///
-    /// Under Eventual consistency a stored dataset re-seeds the background
-    /// cache (it is the latest version as of the commit), so the next read
-    /// does not probe `_versions/` again (knowdb #1174 reclaim-C). An update
-    /// that is not stored (older than the current one) invalidates, as before.
+    /// Under Eventual consistency the update INVALIDATES the background cache,
+    /// as upstream does, so the next read probes `_versions/` and sees any
+    /// commit another handle made after this write. It must not re-seed: the
+    /// committed dataset is "latest" only as of this handle's own commit, and
+    /// a re-seed would serve it for a whole interval, hiding later external
+    /// commits from every unrefreshed read (knowdb #1174 reclaim-C class).
+    /// Only `reload()` re-seeds, because it has just LISTed `_versions/`.
     pub fn update(&self, dataset: Dataset) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.pinned_version.is_some() {
@@ -191,22 +194,12 @@ impl DatasetConsistencyWrapper {
             // cached pointer.
             return;
         }
-        let stored = if dataset.manifest().version >= state.dataset.manifest().version {
-            let dataset = Arc::new(dataset);
-            state.dataset = dataset.clone();
-            Some(dataset)
-        } else {
-            None
-        };
-        // Seed under the state lock, so a concurrent `as_branch` /
-        // `as_latest` (which swap the dataset, then invalidate) cannot be
-        // overtaken by a seed of the dataset they replaced. Lock order is
-        // state -> cache everywhere; no path takes the cache lock first.
+        if dataset.manifest().version >= state.dataset.manifest().version {
+            state.dataset = Arc::new(dataset);
+        }
+        drop(state);
         if let ConsistencyMode::Eventual(bg_cache) = &self.consistency {
-            match stored {
-                Some(dataset) => bg_cache.reseed(dataset),
-                None => bg_cache.invalidate(),
-            }
+            bg_cache.invalidate();
         }
     }
 
@@ -645,8 +638,8 @@ mod tests {
         let ds_v2 = append_to_dataset(uri).await;
         wrapper.update(ds_v2);
 
-        // get() should return v2 immediately (update re-seeded the bg_cache
-        // with v2, knowdb #1174, and the mutex state was updated)
+        // get() should return v2 immediately (update invalidated the bg_cache,
+        // and the mutex state was updated)
         let v = wrapper.get().await.unwrap().version().version;
         assert_eq!(v, 2);
     }
@@ -1012,10 +1005,13 @@ mod tests {
         assert_eq!(seen.probes(), 1, "checkout_latest + version: {seen:?}");
     }
 
-    /// knowdb #1174 reclaim-C: a write's `update()` seeds the cache with the
-    /// dataset it committed. `add()` reads its own version back through
-    /// `get()` after the update, which re-probed `_versions/` before the fix
-    /// (2 = the commit's own LIST + that one); the next query probes nothing.
+    /// knowdb #1174 reclaim-C: a write's `update()` INVALIDATES the cache (as
+    /// upstream does; the re-seed-on-update saving was given up so an own
+    /// write never hides a later external commit, see
+    /// `test_own_write_does_not_hide_a_later_external_commit_1174`). `add()`
+    /// reads its own version back through `get()` after the update, which
+    /// probes `_versions/` (2 = the commit's own LIST + that one) and fills
+    /// the cache, so the next query probes nothing.
     #[tokio::test]
     async fn test_write_then_query_reads_the_committed_dataset_1174() {
         let (_db, table, counter) = counted_eventual_table().await;
@@ -1027,7 +1023,7 @@ mod tests {
         let read = counter.take();
         assert_eq!(
             (write.probes(), read.probes()),
-            (1, 0),
+            (2, 0),
             "update() + read: write {write:?}, query after it {read:?}"
         );
     }
@@ -1060,6 +1056,58 @@ mod tests {
         table.checkout_latest().await.expect("checkout_latest");
         assert_eq!(table.version().await.expect("version"), 2);
         assert_eq!(query_rows(&table).await, 1);
+    }
+
+    /// knowdb #1174 reclaim-C class fix: an own write must not hide another
+    /// handle's later commit. Two handles (two connections, as two pods hold)
+    /// on one table with the production 1 s interval: A writes, B writes, then
+    /// A reads with NO explicit refresh. `update()` invalidates the Eventual
+    /// cache (as upstream does), so A's read probes `_versions/` and sees B's
+    /// commit. With the re-seed-on-update shape A served its own write for up
+    /// to the interval and missed B's row.
+    ///
+    /// A's write is a `delete` (like `update` / `merge_insert`, it calls
+    /// `update()` and does not read its version back). `add()` is not used for
+    /// it: `add()` reads its own version back through `get()` after the
+    /// commit, which LISTs and fills the cache at that moment, upstream too.
+    #[tokio::test]
+    async fn test_own_write_does_not_hide_a_later_external_commit_1174() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let uri = dir.path().to_str().expect("utf8 tempdir");
+        let interval = Duration::from_secs(1);
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let db_a = connect(uri)
+            .read_consistency_interval(interval)
+            .execute()
+            .await
+            .expect("connect a");
+        let a = db_a
+            .create_empty_table("t1174x", schema)
+            .execute()
+            .await
+            .expect("create table");
+        a.add(one_row_batch(1)).execute().await.expect("a seed add");
+        let db_b = connect(uri)
+            .read_consistency_interval(interval)
+            .execute()
+            .await
+            .expect("connect b");
+        let b = db_b
+            .open_table("t1174x")
+            .execute()
+            .await
+            .expect("open on b");
+
+        let start = std::time::Instant::now();
+        a.delete("id = 1").await.expect("a delete");
+        b.add(one_row_batch(2)).execute().await.expect("b add");
+        let rows = query_rows(&a).await;
+        let elapsed = start.elapsed();
+        assert_eq!(
+            rows, 1,
+            "A's unrefreshed read after its own write missed B's commit (elapsed {elapsed:?}, interval {interval:?})"
+        );
+        assert_eq!(a.version().await.expect("version"), 4);
     }
 
     /// Helper: poison the mutex inside a DatasetConsistencyWrapper.
